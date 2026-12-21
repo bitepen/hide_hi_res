@@ -10,9 +10,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.VectorDrawable;
 import android.view.View;
 
-import java.util.Collections;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -25,15 +23,15 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TARGET_PKG = "com.google.android.apps.photos";
     private static final ThreadLocal<int[]> currentTile = new ThreadLocal<>();
-    private static final Set<String> loggedDescs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final AtomicBoolean loggedClass = new AtomicBoolean(false);
     private static final AtomicInteger drawLogCount = new AtomicInteger(0);
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!TARGET_PKG.equals(lpparam.packageName)) return;
-        XposedBridge.log("[HideHiRes] 模块已成功加载进 Google 相册！");
+        XposedBridge.log("[HideHiRes] 定向探针已加载！");
 
-        // 1. 探测 View.draw 和无障碍描述
+        // 1. 直接盯住 PhotoCellView
         XposedHelpers.findAndHookMethod(
                 View.class,
                 "draw",
@@ -42,49 +40,48 @@ public class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         View view = (View) param.thisObject;
-                        CharSequence cs = view.getContentDescription();
-                        if (cs == null) return;
-                        String desc = cs.toString();
+                        if (!"PhotoCellView".equals(view.getClass().getSimpleName())) return;
 
-                        if (loggedDescs.size() < 15 && loggedDescs.add(desc)) {
-                            XposedBridge.log("[HideHiRes] 发现 desc (" + view.getClass().getSimpleName()
-                                    + ", " + view.getWidth() + "x" + view.getHeight() + "): " + desc);
+                        if (loggedClass.compareAndSet(false, true)) {
+                            XposedBridge.log("[HideHiRes] 找到完整类名: " + view.getClass().getName());
                         }
-
-                        String lower = desc.toLowerCase();
-                        if (desc.contains("高分辨率") || lower.contains("high resolution") || lower.contains("hi-res")) {
-                            param.setObjectExtra("hit", Boolean.TRUE);
-                            param.setObjectExtra("prev", currentTile.get());
-                            currentTile.set(new int[]{view.getWidth(), view.getHeight()});
-                        }
+                        param.setObjectExtra("is_cell", Boolean.TRUE);
+                        param.setObjectExtra("prev", currentTile.get());
+                        currentTile.set(new int[]{view.getWidth(), view.getHeight()});
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        if (Boolean.TRUE.equals(param.getObjectExtra("hit"))) {
+                        if (Boolean.TRUE.equals(param.getObjectExtra("is_cell"))) {
                             currentTile.set((int[]) param.getObjectExtra("prev"));
                         }
                     }
                 }
         );
 
-        // 2. 探测 Drawable.draw
+        // 2. 抓取 PhotoCellView 内部所有的 Drawable 绘制
         XC_MethodHook drawableHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 int[] tile = currentTile.get();
                 if (tile == null) return;
+                Drawable d = (Drawable) param.thisObject;
+                Rect b = d.getBounds();
+                // 过滤掉铺满整格的照片本体，只记录小图标
+                if (b.width() > tile[0] / 2 && b.height() > tile[1] / 2) return;
+
                 if (drawLogCount.incrementAndGet() <= 30) {
-                    Drawable d = (Drawable) param.thisObject;
                     XposedBridge.log("[HideHiRes] Drawable=" + d.getClass().getSimpleName()
-                            + ", bounds=" + d.getBounds() + ", tile=" + tile[0] + "x" + tile[1]);
+                            + ", bounds=" + b
+                            + ", intrinsic=" + d.getIntrinsicWidth() + "x" + d.getIntrinsicHeight()
+                            + ", tile=" + tile[0] + "x" + tile[1]);
                 }
             }
         };
         XposedHelpers.findAndHookMethod(VectorDrawable.class, "draw", Canvas.class, drawableHook);
         XposedHelpers.findAndHookMethod(BitmapDrawable.class, "draw", Canvas.class, drawableHook);
 
-        // 3. 探测 Canvas.drawBitmap
+        // 3. 抓取 PhotoCellView 内部所有的 Canvas.drawBitmap 绘制
         XC_MethodHook bitmapHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -92,9 +89,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (tile == null) return;
                 if (!(param.args[0] instanceof Bitmap)) return;
                 Bitmap bmp = (Bitmap) param.args[0];
+                if (bmp.getWidth() > tile[0] / 2 && bmp.getHeight() > tile[1] / 2) return;
+
                 if (drawLogCount.incrementAndGet() <= 30) {
                     XposedBridge.log("[HideHiRes] Canvas.drawBitmap: bmp="
-                            + bmp.getWidth() + "x" + bmp.getHeight() + ", tile=" + tile[0] + "x" + tile[1]);
+                            + bmp.getWidth() + "x" + bmp.getHeight()
+                            + ", tile=" + tile[0] + "x" + tile[1]);
                 }
             }
         };

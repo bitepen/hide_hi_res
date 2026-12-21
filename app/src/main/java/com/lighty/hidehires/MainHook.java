@@ -5,13 +5,13 @@ import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.drawable.Drawable;
+import android.text.TextPaint;
 import android.view.View;
 
 import java.lang.reflect.Field;
+import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -24,24 +24,25 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String TARGET_PKG = "com.google.android.apps.photos";
     private static final String CAMERA_PKG = "com.google.android.GoogleCamera";
     private static final String CELL_CLASS = "com.google.android.apps.photos.photoadapteritem.PhotoCellView";
-    private static final Pattern ICON_ID_PATTERN = Pattern.compile("SpecialTypesProvider/icon/(\\d+)/badge");
+    private static final String ICON_PREFIX = "SpecialTypesProvider/icon/";
+    private static final String ICON_SUFFIX = "/badge";
 
-    // 缓存反射字段，保证高速滑动零卡顿
-    private static volatile Field overlayDrawableField;
-    private static volatile Field badgeHolderField;
-    private static volatile Field badgePaintField;
-    private static volatile Field badgeRequestField;
+    // 缓存反射字段
+    private static Field overlayDrawableField;
+    private static Field badgeHolderField;
+    private static Field badgePaintField;
+    private static Field badgeRequestField;
 
-    // 缓存每个图标 ID 是否需要隐藏
-    private static final Map<String, Boolean> hideIdCache = new ConcurrentHashMap<>();
+    // 仅在主线程 onDraw 中访问，无需同步开销
+    private static final Map<Object, Boolean> requestCache = new WeakHashMap<>();
+    private static final Map<String, Boolean> hideIdCache = new HashMap<>();
     private static Resources cameraRes;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!TARGET_PKG.equals(lpparam.packageName)) return;
-        XposedBridge.log("[HideHiRes] 正式版已加载！");
 
-        // 预置当前确认的 HI RES 图标 ID
+        // 预置当前已确认的 HI RES 图标 ID
         hideIdCache.put("2131231504", Boolean.TRUE);
 
         XposedHelpers.findAndHookMethod(
@@ -61,20 +62,24 @@ public class MainHook implements IXposedHookLoadPackage {
                             if (badgeHolder == null) return;
 
                             Paint paint = (Paint) badgePaintField.get(badgeHolder);
-                            Object request = badgeRequestField.get(badgeHolder);
-                            if (paint == null || request == null) return;
+                            if (paint == null) return;
 
-                            String reqStr = request.toString();
-                            Matcher m = ICON_ID_PATTERN.matcher(reqStr);
-                            if (m.find()) {
-                                String iconId = m.group(1);
-                                if (shouldHide(cell.getContext(), iconId)) {
-                                    paint.setAlpha(0);
+                            Object request = badgeRequestField.get(badgeHolder);
+                            boolean hide = false;
+
+                            if (request != null) {
+                                Boolean cached = requestCache.get(request);
+                                if (cached != null) {
+                                    hide = cached;
                                 } else {
-                                    paint.setAlpha(255);
+                                    hide = resolveShouldHide(cell.getContext(), request);
+                                    requestCache.put(request, hide);
                                 }
-                            } else {
-                                paint.setAlpha(255);
+                            }
+
+                            int targetAlpha = hide ? 0 : 255;
+                            if (paint.getAlpha() != targetAlpha) {
+                                paint.setAlpha(targetAlpha);
                             }
                         } catch (Throwable ignored) {
                         }
@@ -83,9 +88,18 @@ public class MainHook implements IXposedHookLoadPackage {
         );
     }
 
-    private boolean shouldHide(Context context, String iconId) {
-        Boolean cached = hideIdCache.get(iconId);
-        if (cached != null) return cached;
+    private boolean resolveShouldHide(Context context, Object request) {
+        String reqStr = request.toString();
+        int start = reqStr.indexOf(ICON_PREFIX);
+        if (start == -1) return false;
+
+        start += ICON_PREFIX.length();
+        int end = reqStr.indexOf(ICON_SUFFIX, start);
+        if (end == -1) return false;
+
+        String iconId = reqStr.substring(start, end);
+        Boolean cachedId = hideIdCache.get(iconId);
+        if (cachedId != null) return cachedId;
 
         boolean hide = false;
         try {
@@ -93,12 +107,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 cameraRes = context.getPackageManager().getResourcesForApplication(CAMERA_PKG);
             }
             String entryName = cameraRes.getResourceEntryName(Integer.parseInt(iconId));
-            XposedBridge.log("[HideHiRes] 发现相机角标: id=" + iconId + ", name=" + entryName);
             String lower = entryName.toLowerCase();
-            // 兼容未来 Pixel 相机更新后 ID 变动的情况
             if (lower.contains("hires") || lower.contains("high_res") || lower.contains("50mp")) {
                 hide = true;
             }
+            XposedBridge.log("[HideHiRes] 识别新角标: id=" + iconId + ", name=" + entryName + ", hide=" + hide);
         } catch (Throwable ignored) {
         }
         hideIdCache.put(iconId, hide);
@@ -136,9 +149,9 @@ public class MainHook implements IXposedHookLoadPackage {
             for (Field cf : child.getClass().getDeclaredFields()) {
                 cf.setAccessible(true);
                 Object cv = cf.get(child);
-                if (cv instanceof Paint && !(cv instanceof android.text.TextPaint)) {
+                if (cv instanceof Paint && !(cv instanceof TextPaint)) {
                     foundPaint = cf;
-                } else if (cv != null && cv.toString().contains("SpecialTypesProvider/icon/")) {
+                } else if (cv != null && cv.toString().contains(ICON_PREFIX)) {
                     foundReq = cf;
                 }
             }
